@@ -1789,19 +1789,25 @@ async function toggleScreen(){
     // If the instructor has no camera sender (cam was off), addTrack + manual
     // renegotiation via onnegotiationneeded is used as fallback.
     for(const [pid, pc] of Object.entries(_peerConns)){
-      const videoSender=pc.getSenders().find(s=>s.track?.kind==='video'||s.track===null);
-      if(videoSender){
-        // Happy path — swap existing video sender with screen track
-        await videoSender.replaceTrack(scrTrack).catch(e=>{
+      const videoSender=pc.getSenders().find(s=>s.track?.kind==='video');
+      // After removeTrack (on screen-share stop), sender.track becomes null
+      // but the transceiver remains. getSenders().find(s=>s.track?.kind) misses
+      // null-track senders, causing addTrack on re-share → duplicate video sender.
+      // Check getTransceivers() as fallback to find that null-track video sender.
+      const nullVideoSender = !videoSender
+        ? pc.getSenders().find(s=>s.track===null&&
+            pc.getTransceivers().find(t=>t.sender===s&&t.mid!==null))
+        : null;
+      const effectiveSender = videoSender || nullVideoSender;
+      if(effectiveSender){
+        await effectiveSender.replaceTrack(scrTrack).catch(e=>{
           console.warn('[edumeet] replaceTrack failed:',e.message);
         });
       } else {
-        // No video sender yet (instructor had camera off from the start)
-        // Use the named stream so ontrack can identify it as screen share
+        // No video transceiver at all (camera never enabled)
         const namedStream = new MediaStream([scrTrack]);
         Object.defineProperty(namedStream, 'id', {value:'edumeet-screen'});
         pc.addTrack(scrTrack, namedStream);
-        // Manually trigger renegotiation since onnegotiationneeded may not fire
         _triggerRenegotiation(pc, pid);
       }
     }
@@ -2308,6 +2314,7 @@ function leaveRoom(){
   _activeScreenStream=null;
   _activeScreenSharer=null;
   _peerSharing=null;
+  Object.keys(_remoteScreenTracks).forEach(k=>delete _remoteScreenTracks[k]);
   _handUp=false;
   _micOn=true; _camOn=true;
   _screenSenderId=null;
@@ -2464,6 +2471,7 @@ let _activeScreenTrack  = null;   // live getDisplayMedia video track
 let _activeScreenStream = null;   // full getDisplayMedia stream
 let _activeScreenSharer = null;   // 'local' when we are sharing
 let _peerSharing        = null;   // peerId of the remote peer sharing
+const _remoteScreenTracks = {};   // peerId → live screen MediaStreamTrack received via ontrack
 
 /* ── Signaling connection ── */
 function connectSignaling(){
@@ -2652,9 +2660,11 @@ function createPC(peerId, isOfferer){
   // or track labels (which vary per browser/OS).
   if(_activeScreenTrack && _activeScreenTrack.readyState==='live'){
     if(!pc.getSenders().find(s=>s.track?.id===_activeScreenTrack.id)){
-      // Named stream — id 'edumeet-screen' is the detection signal
+      // Tag the stream with a custom flag (MediaStream.id is read-only,
+      // Object.defineProperty silently fails on it).
+      // Use _isScreenStream flag — checked in ontrack via e.streams.
       const namedStream = new MediaStream([_activeScreenTrack]);
-      Object.defineProperty(namedStream, 'id', {value:'edumeet-screen'});
+      namedStream._isScreenStream = true;
       pc.addTrack(_activeScreenTrack, namedStream);
       console.log('[ScreenShare] Attaching active screen track to new peer:', peerId.slice(0,8));
     }
@@ -2693,7 +2703,7 @@ function createPC(peerId, isOfferer){
     // byStream: sharer tags screen track stream with id='edumeet-screen' in SDP.
     // This is the MOST reliable signal — transmitted in the SDP a:msid line,
     // works on all browsers, not affected by OS/browser label differences.
-    const byStream = e.streams.some(s=>s.id==='edumeet-screen');
+    const byStream = e.streams.some(s=>s._isScreenStream===true);
     // byDC: DC message set _peerSharing before this ontrack fired
     const byDC     = _peerSharing===peerId;
     // byLabel: getDisplayMedia tracks have recognisable labels on most platforms
@@ -2710,12 +2720,16 @@ function createPC(peerId, isOfferer){
       {byStream,byDC,byLabel,byHint,bySecond});
 
     if(isScreen){
-      // Show in spotlight — create an isolated MediaStream so the <video>
-      // element doesn't share a srcObject with anything else
+      // Store the track so edu-screen-start poll can find it directly
+      _remoteScreenTracks[peerId]=track;
+      // Show in spotlight
       const spotStream=new MediaStream([track]);
       showSpotlight(spotStream,
         `🖥 ${_peerNames[peerId]||'Instructor'} is sharing their screen`);
-      track.addEventListener('ended',()=>{ hideSpotlight(); _peerSharing=null; });
+      track.addEventListener('ended',()=>{
+        hideSpotlight(); _peerSharing=null;
+        delete _remoteScreenTracks[peerId];
+      });
     } else {
       // Camera track — add to peer stream for the video grid
       if(!_peerStreams[peerId]) _peerStreams[peerId]=new MediaStream();
@@ -2999,36 +3013,58 @@ function handleData(from, d){
       if(_activePoll) renderPollResults(_activePoll);
       break;
 
-    case 'edu-screen-start':
-      // Set _peerSharing BEFORE ontrack may fire, so byDC flag works in createPC
+        case 'edu-screen-start':
+      // Set _peerSharing BEFORE ontrack fires — enables byDC detection in ontrack
       _peerSharing=from;
       {
         const sharerName=d.sharer||_peerNames[from]||'Instructor';
+        const label=`🖥 ${sharerName} is sharing their screen`;
+
         if($('screen-spotlight')?.classList.contains('visible')){
-          // Already visible (ontrack fired first) — just update label
+          // ontrack already fired and showed the spotlight — just update the label
           const lbl=$('screen-spotlight-label');
-          if(lbl) lbl.textContent=`🖥 ${sharerName} is sharing their screen`;
-        } else {
-          showToast(`🖥 ${sharerName} started sharing their screen`);
-          // Poll for the track to arrive via ontrack (up to 5s)
-          let tries=0;
-          const poll=setInterval(()=>{
-            tries++;
-            if($('screen-spotlight')?.classList.contains('visible')){
-              clearInterval(poll); return;
-            }
-            const ps=_peerStreams[from];
-            const liveVid=ps?.getVideoTracks().find(t=>t.readyState==='live');
-            if(liveVid){
-              clearInterval(poll);
-              showSpotlight(new MediaStream([liveVid]),`🖥 ${sharerName} is sharing their screen`);
-            } else if(tries>50) clearInterval(poll);
-          },100);
+          if(lbl) lbl.textContent=label;
+          break;
         }
+
+        // ontrack has not fired yet.
+        // WRONG approach: poll _peerStreams[from] — screen tracks are NEVER added there.
+        // CORRECT: poll the PC's getReceivers() for a live video track.
+        showToast(label);
+        let tries=0;
+        const poll=setInterval(()=>{
+          tries++;
+          if($('screen-spotlight')?.classList.contains('visible')){
+            clearInterval(poll); return;
+          }
+          const pc=_peerConns[from];
+          if(pc){
+            const videoReceivers=pc.getReceivers().filter(r=>
+              r.track?.kind==='video'&&r.track.readyState==='live');
+            // Pick the screen track receiver:
+            // If there are 2 video receivers, the 2nd is screen.
+            // If there is 1, it may be screen (cam-off sharer) — use _peerSharing as confirmation.
+            let screenTrack=null;
+            if(videoReceivers.length>=2){
+              // Find the one NOT already in _peerStreams
+              const camTrackIds=new Set((_peerStreams[from]?.getVideoTracks()||[]).map(t=>t.id));
+              const screen=videoReceivers.find(r=>!camTrackIds.has(r.track.id));
+              screenTrack=screen?.track||videoReceivers[1].track;
+            } else if(videoReceivers.length===1&&_peerSharing===from){
+              screenTrack=videoReceivers[0].track;
+            }
+            if(screenTrack){
+              clearInterval(poll);
+              showSpotlight(new MediaStream([screenTrack]),label);
+              return;
+            }
+          }
+          if(tries>60) clearInterval(poll);
+        },100);
       }
       break;
 
-    case 'edu-screen-stop':
+        case 'edu-screen-stop':
       _peerSharing=null; hideSpotlight(); patchVideoGrid();
       showToast('🖥 Screen share ended');
       break;
