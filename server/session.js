@@ -5,7 +5,7 @@ const { SESSION_TTL_MS } = require('./config');
 const MAX_P2P   = 2;
 const MAX_GROUP = 500;
 
-// Room = { id, mode:'p2p'|'group', peers: Map<peerId,{id,ws,name,joinedAt}>, createdAt, lastActivity }
+// Room = { id, mode:'p2p'|'group', peers: Map<peerId,{id,ws,name,joinedAt}>, mediaState, createdAt, lastActivity }
 const rooms    = new Map();
 const peerRoom = new Map(); // peerId → roomId
 
@@ -13,7 +13,14 @@ function now() { return Date.now(); }
 function touch(r) { r.lastActivity = now(); }
 
 function createRoom(roomId, mode) {
-  const room = { id:roomId, mode: mode||'p2p', peers: new Map(), createdAt:now(), lastActivity:now() };
+  const room = {
+    id: roomId,
+    mode: mode || 'p2p',
+    peers: new Map(),
+    mediaState: { screenShare: null },
+    createdAt: now(),
+    lastActivity: now(),
+  };
   rooms.set(roomId, room);
   return room;
 }

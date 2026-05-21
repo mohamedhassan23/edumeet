@@ -516,12 +516,28 @@ body{
 .chat-input-row{
   padding:10px;border-top:1px solid var(--bdr1);display:flex;gap:6px;flex-shrink:0;
 }
-.chat-input-row input{
+.chat-input-row textarea{
   flex:1;padding:8px 12px;border-radius:8px;
   background:var(--bg3);border:1px solid var(--bdr2);
   color:var(--tx1);font-size:.82rem;font-family:var(--font);outline:none;
+  resize:none;               /* no manual resize handle */
+  overflow-y:hidden;         /* hide scrollbar until max-height reached */
+  min-height:36px;           /* same height as before */
+  max-height:120px;          /* ~4–5 lines, then scroll */
+  line-height:1.45;
+  box-sizing:border-box;
+  display:block;
+  transition:height .1s ease;
 }
-.chat-input-row input:focus{border-color:var(--bdr4);}
+.chat-input-row textarea:focus{border-color:var(--bdr4);}
+/* When content exceeds max-height, show scrollbar */
+.chat-input-row textarea.overflow{overflow-y:auto;}
+/* force-muted mic button locked state */
+.ctrl-btn.force-muted{
+  opacity:.55;
+  cursor:not-allowed !important;
+  pointer-events:none;
+}
 .chat-send{
   padding:8px 12px;border-radius:8px;border:none;
   background:var(--cyan);color:#020d0d;font-size:.82rem;font-weight:700;
@@ -1002,7 +1018,7 @@ body{
       <div class="right-panel" id="panel-chat">
         <div class="chat-msgs" id="chat-msgs"></div>
         <div class="chat-input-row">
-          <input id="chat-input" type="text" placeholder="Message everyone…" maxlength="500"/>
+          <textarea id="chat-input" placeholder="Message everyone…" maxlength="500" rows="1"></textarea>
           <button class="chat-send" id="chat-send">↑</button>
         </div>
       </div>
@@ -1530,7 +1546,15 @@ function initMeetingUI(){
   $('ctrl-screen').addEventListener('click',toggleScreen);
   $('ctrl-hand')  .addEventListener('click',toggleHand);
   $('ctrl-end')   .addEventListener('click',leaveRoom);
-  $('ctrl-request-screen')?.addEventListener('click', requestScreenShare);
+  $('ctrl-request-screen')?.addEventListener('click', ()=>{
+    // If the student is currently sharing, this button stops the share.
+    // If not sharing, it requests permission from the instructor.
+    if(_activeScreenSharer==='local' && _activeScreenStream){
+      stopStudentScreenShare();
+    } else {
+      requestScreenShare();
+    }
+  });
   $('screen-req-approve')  ?.addEventListener('click', approveScreenShare);
   $('screen-req-deny')     ?.addEventListener('click', denyScreenShare);
 
@@ -1571,6 +1595,23 @@ function initMeetingUI(){
   $('chat-send').addEventListener('click',sendChat);
   $('chat-input').addEventListener('keydown',e=>{
     if(e.key==='Enter'&&!e.shiftKey){ e.preventDefault(); sendChat(); }
+    // Shift+Enter: newline is inserted by default — just trigger auto-resize
+  });
+  // Auto-resize textarea as user types
+  $('chat-input').addEventListener('input',()=>{
+    const ta=$('chat-input');
+    ta.style.height='';           // reset to measure natural scrollHeight
+    const maxH=120;
+    const newH=Math.min(ta.scrollHeight, maxH);
+    ta.style.height=newH+'px';
+    // Toggle scrollbar class when at max
+    if(ta.scrollHeight>maxH){
+      ta.style.overflowY='auto';
+      ta.classList.add('overflow');
+    } else {
+      ta.style.overflowY='hidden';
+      ta.classList.remove('overflow');
+    }
   });
 
   // Export
@@ -1705,6 +1746,14 @@ function patchVideoGrid(){
    CONTROLS
 ══════════════════════════════════════════════════════ */
 function toggleMic(){
+  // Instructor has force-muted this client — block any unmute attempt
+  if(_myForceMuted && !_micOn){
+    // Student tried to unmute while force-muted: re-enforce lock, show feedback
+    showToast('🔇 You have been muted by the instructor');
+    // Ensure mic track stays disabled (defensive)
+    _localStream?.getAudioTracks().forEach(t=>{ t.enabled=false; });
+    return;
+  }
   _micOn=!_micOn;
   // Only affect local microphone track — never touch remote <audio> elements
   _localStream?.getAudioTracks().forEach(t=>t.enabled=_micOn);
@@ -1730,6 +1779,9 @@ function toggleCam(){
 
 // Track ID being screen-shared (used to restore camera on stop)
 let _screenSenderId = null;
+// True when the instructor has force-muted this client.
+// While true, the student CANNOT unmute themselves.
+let _myForceMuted = false;
 // Saved camera track so we can restore it after screen share stops
 let _savedCamTrack  = null;
 
@@ -1746,6 +1798,7 @@ async function toggleScreen(){
     }
     _screenSenderId=null; _savedCamTrack=null;
     _activeScreenTrack=null; _activeScreenStream=null; _activeScreenSharer=null;
+    publishScreenShareState(false);
 
     // Update UI
     $('ctrl-screen').classList.remove('off');
@@ -1754,7 +1807,7 @@ async function toggleScreen(){
     hideSpotlight();
 
     // Tell everyone to hide spotlight
-    broadcastData({type:'edu-screen-stop'});
+    broadcastData({type:'edu-screen-stop', sharerPeerId:_myPeerId});
 
   } else {
     // ── START sharing ─────────────────────────────────────────────────────
@@ -1778,6 +1831,7 @@ async function toggleScreen(){
     _activeScreenTrack  = scrTrack;
     _activeScreenStream = stream;
     _activeScreenSharer = 'local';
+    publishScreenShareState(true, scrTrack, stream);
     console.log('[ScreenShare] Active screen track set:', scrTrack.id.slice(0,8));
 
     // Save the camera track so we can restore it later
@@ -1805,9 +1859,7 @@ async function toggleScreen(){
         });
       } else {
         // No video transceiver at all (camera never enabled)
-        const namedStream = new MediaStream([scrTrack]);
-        Object.defineProperty(namedStream, 'id', {value:'edumeet-screen'});
-        pc.addTrack(scrTrack, namedStream);
+        pc.addTrack(scrTrack, stream);
         _triggerRenegotiation(pc, pid);
       }
     }
@@ -1819,7 +1871,8 @@ async function toggleScreen(){
     showSpotlight(stream, 'You are sharing your screen');
 
     // Tell students to show spotlight
-    broadcastData({type:'edu-screen-start',sharer:_myName});
+    broadcastData({type:'edu-screen-start',sharer:_myName,sharerPeerId:_myPeerId,
+      streamId:stream.id,trackId:scrTrack.id});
 
     // Browser "Stop sharing" button
     scrTrack.addEventListener('ended',()=>{ if(_screenSharing) toggleScreen(); });
@@ -2099,6 +2152,10 @@ function sendChat(){
   const text=input.value.trim();
   if(!text) return;
   input.value='';
+  // Reset textarea height after clearing
+  input.style.height='';
+  input.style.overflowY='hidden';
+  input.classList.remove('overflow');
   appendChat(_myName,text,true);
   broadcastData({type:'edu-chat',name:_myName,text});
 }
@@ -2314,6 +2371,10 @@ function leaveRoom(){
   _activeScreenStream=null;
   _activeScreenSharer=null;
   _peerSharing=null;
+  _myForceMuted=false;   // clear force-mute on leave
+  _knownScreenShare=null;
+  Object.keys(_screenStreamIds).forEach(k=>delete _screenStreamIds[k]);
+  Object.keys(_screenTrackIds).forEach(k=>delete _screenTrackIds[k]);
   Object.keys(_remoteScreenTracks).forEach(k=>delete _remoteScreenTracks[k]);
   _handUp=false;
   _micOn=true; _camOn=true;
@@ -2390,6 +2451,14 @@ function hideScreenRequestToast(){
   $('screen-request-toast')?.classList.remove('visible');
 }
 
+// Called when student clicks "Stop Share" while sharing is active
+function stopStudentScreenShare(){
+  if(!_activeScreenStream) return;
+  // Stop all tracks — this triggers the 'ended' event handler in startStudentScreenShare
+  // which does all the cleanup (DC messages, removeTrack, UI reset)
+  _activeScreenStream.getTracks().forEach(t=>t.stop());
+}
+
 async function startStudentScreenShare(){
   // Called after instructor approves
   let stream;
@@ -2411,6 +2480,7 @@ async function startStudentScreenShare(){
   _activeScreenTrack=scrTrack;
   _activeScreenStream=stream;
   _activeScreenSharer='local';
+  publishScreenShareState(true, scrTrack, stream);
 
   // Show in student's own spotlight
   showSpotlight(stream, 'You are sharing your screen');
@@ -2426,11 +2496,13 @@ async function startStudentScreenShare(){
   }
 
   // Tell everyone (backup signal with sharer info)
-  broadcastData({type:'edu-screen-start', sharer:_myName, sharerPeerId:_myPeerId});
+  broadcastData({type:'edu-screen-start', sharer:_myName, sharerPeerId:_myPeerId,
+    streamId:stream.id, trackId:scrTrack.id});
 
   scrTrack.addEventListener('ended', async ()=>{
     stream.getTracks().forEach(t=>t.stop());
     _activeScreenTrack=null; _activeScreenStream=null; _activeScreenSharer=null;
+    publishScreenShareState(false);
     hideSpotlight();
     $('screenshare-banner').classList.remove('visible');
     const rb=$('ctrl-request-screen');
@@ -2440,7 +2512,7 @@ async function startStudentScreenShare(){
       const sender=pc.getSenders().find(s=>s.track?.id===scrId);
       if(sender) try{ pc.removeTrack(sender); }catch{}
     }
-    broadcastData({type:'edu-screen-stop'});
+    broadcastData({type:'edu-screen-stop', sharerPeerId:_myPeerId});
   });
 }
 
@@ -2474,6 +2546,10 @@ let _peerSharing        = null;   // peerId of the remote peer sharing
 const _remoteScreenTracks = {};   // peerId → live screen MediaStreamTrack received via ontrack
 
 /* ── Signaling connection ── */
+let _knownScreenShare   = null;   // latest room-level screen share snapshot from signaling
+const _screenStreamIds  = {};     // peerId -> advertised screen MediaStream.id
+const _screenTrackIds   = {};     // peerId -> advertised screen MediaStreamTrack.id
+
 function connectSignaling(){
   const wsUrl=`${location.protocol==='https:'?'wss':'ws'}://${location.host}/signal`;
   try{ _ws=new WebSocket(wsUrl); }
@@ -2509,6 +2585,56 @@ function wsSend(obj){
 }
 
 /* ── Signal handler ── */
+function publishScreenShareState(active, track=null, stream=null){
+  wsSend({
+    type: 'media-state',
+    media: 'screenShare',
+    active: !!active,
+    name: _myName,
+    streamId: active ? (stream?.id || null) : null,
+    trackId: active ? (track?.id || null) : null,
+  });
+}
+
+function rememberRemoteScreenShare(share){
+  if(!share?.active || !share.peerId){
+    const previous = _peerSharing;
+    _knownScreenShare = null;
+    _peerSharing = null;
+    Object.keys(_screenStreamIds).forEach(k=>delete _screenStreamIds[k]);
+    Object.keys(_screenTrackIds).forEach(k=>delete _screenTrackIds[k]);
+    if(previous && previous!==_myPeerId){
+      hideSpotlight();
+      patchVideoGrid();
+    }
+    return;
+  }
+
+  _knownScreenShare = share;
+  if(share.peerId !== _myPeerId){
+    _peerSharing = share.peerId;
+    if(share.name) _peerNames[share.peerId] = share.name;
+    if(share.streamId) _screenStreamIds[share.peerId] = share.streamId;
+    if(share.trackId) _screenTrackIds[share.peerId] = share.trackId;
+  }
+}
+
+function applyMediaState(mediaState){
+  rememberRemoteScreenShare(mediaState?.screenShare || null);
+}
+
+function ensureScreenReceiveTransceivers(pc, peerId){
+  if(_peerSharing !== peerId) return false;
+  const videoTransceivers = pc.getTransceivers().filter(t=>
+    t.sender?.track?.kind === 'video' || t.receiver?.track?.kind === 'video');
+  let added = false;
+  while(videoTransceivers.length < 2){
+    videoTransceivers.push(pc.addTransceiver('video', {direction:'recvonly'}));
+    added = true;
+  }
+  return added;
+}
+
 async function handleSignal(msg){
   switch(msg.type){
 
@@ -2516,6 +2642,7 @@ async function handleSignal(msg){
       _myPeerId  = msg.peerId;
       _iceServers= msg.iceServers?.length ? msg.iceServers : DEFAULT_ICE;
       console.log('[edumeet] joined as',_myPeerId,'room',msg.roomId);
+      applyMediaState(msg.mediaState);
 
       // Replace self-placeholder with real peerId
       if(_students.has('self')){
@@ -2589,6 +2716,10 @@ async function handleSignal(msg){
       }
       break;
 
+    case 'media-state':
+      applyMediaState(msg.mediaState);
+      break;
+
     case 'error':
       console.warn('[edumeet] server error',msg.code,msg.message);
       if(msg.code==='room_full') showToast('❌ Room is full (max 500)');
@@ -2600,6 +2731,7 @@ async function handleSignal(msg){
 async function createOffer(peerId){
   const pc=createPC(peerId, true);  // createPC attaches active screen track if present
   try{
+    ensureScreenReceiveTransceivers(pc, peerId);
     const offer=await pc.createOffer();
     await pc.setLocalDescription(offer);
     wsSend({type:'offer',to:peerId,sdp:pc.localDescription});
@@ -2620,6 +2752,9 @@ async function handleOffer(msg){
     const answer=await pc.createAnswer();
     await pc.setLocalDescription(answer);
     wsSend({type:'answer',to:peerId,sdp:pc.localDescription});
+    if(_activeScreenTrack?.readyState==='live'){
+      setTimeout(()=>_renegotiate(pc, peerId), 250);
+    }
   }catch(e){ console.error('[edumeet] handleOffer failed',e); }
 }
 
@@ -2653,19 +2788,11 @@ function createPC(peerId, isOfferer){
   }
 
   // ── Active screen share — add to new PC so late joiner gets it ──────────
-  // We use a MediaStream with a fixed well-known id='edumeet-screen'.
-  // This id is transmitted in the SDP (a:msid line), so the receiver's
-  // ontrack handler can detect the screen track reliably via e.streams[0].id,
-  // without relying on contentHint (which is not transmitted over the wire)
-  // or track labels (which vary per browser/OS).
+  // Use the real getDisplayMedia stream so its SDP msid can be matched by late joiners.
   if(_activeScreenTrack && _activeScreenTrack.readyState==='live'){
     if(!pc.getSenders().find(s=>s.track?.id===_activeScreenTrack.id)){
-      // Tag the stream with a custom flag (MediaStream.id is read-only,
-      // Object.defineProperty silently fails on it).
-      // Use _isScreenStream flag — checked in ontrack via e.streams.
-      const namedStream = new MediaStream([_activeScreenTrack]);
-      namedStream._isScreenStream = true;
-      pc.addTrack(_activeScreenTrack, namedStream);
+      const screenStream = _activeScreenStream || new MediaStream([_activeScreenTrack]);
+      pc.addTrack(_activeScreenTrack, screenStream);
       console.log('[ScreenShare] Attaching active screen track to new peer:', peerId.slice(0,8));
     }
   }
@@ -2700,12 +2827,12 @@ function createPC(peerId, isOfferer){
     const hint  = track.contentHint||'';
     const lbl   = (track.label||'').toLowerCase();
 
-    // byStream: sharer tags screen track stream with id='edumeet-screen' in SDP.
-    // This is the MOST reliable signal — transmitted in the SDP a:msid line,
-    // works on all browsers, not affected by OS/browser label differences.
-    const byStream = e.streams.some(s=>s._isScreenStream===true);
-    // byDC: DC message set _peerSharing before this ontrack fired
-    const byDC     = _peerSharing===peerId;
+    // byStream/byTrack: the sharer publishes the real screen msid via signaling.
+    const expectedStreamId = _screenStreamIds[peerId];
+    const expectedTrackId  = _screenTrackIds[peerId];
+    const byStream = !!expectedStreamId && e.streams.some(s=>s.id===expectedStreamId);
+    const byTrack  = !!expectedTrackId && track.id===expectedTrackId;
+    const byState  = _peerSharing===peerId;
     // byLabel: getDisplayMedia tracks have recognisable labels on most platforms
     const byLabel  = lbl.includes('screen')||lbl.includes('window')||
                      lbl.includes('display')||lbl.includes('monitor')||
@@ -2715,9 +2842,10 @@ function createPC(peerId, isOfferer){
     // bySecond: peer already has a camera track — this second video is the screen
     const bySecond = (_peerStreams[peerId]?.getVideoTracks().length||0)>=1;
 
-    const isScreen = byStream||byDC||byLabel||byHint||bySecond;
+    const bySingleExpected = byState && !expectedStreamId && !expectedTrackId && !bySecond;
+    const isScreen = byStream||byTrack||byLabel||byHint||bySecond||bySingleExpected;
     if(isScreen) console.log('[ScreenShare] Screen track detected for', peerId.slice(0,8),
-      {byStream,byDC,byLabel,byHint,bySecond});
+      {byStream,byTrack,byState,byLabel,byHint,bySecond,bySingleExpected});
 
     if(isScreen){
       // Store the track so edu-screen-start poll can find it directly
@@ -2793,7 +2921,9 @@ function wireDataChannel(dc, peerId){
     if(_activeScreenTrack && _activeScreenTrack.readyState==='live'){
       console.log('[ScreenShare] Notifying late joiner of active share:', peerId.slice(0,8));
       dcSend(peerId,{type:'edu-screen-start',
-        sharer:_myName, sharerPeerId:_myPeerId});
+        sharer:_myName, sharerPeerId:_myPeerId,
+        streamId:_activeScreenStream?.id||null,
+        trackId:_activeScreenTrack.id});
     }
 
     // 4. Flush any queued messages
@@ -2881,7 +3011,8 @@ function broadcastData(data){
 
 function broadcastMeta(){
   broadcastData({type:'edu-meta',name:_myName,role:_myRole,
-    micOn:_micOn,camOn:_camOn,handUp:_handUp,peerId:_myPeerId});
+    micOn:_micOn,camOn:_camOn,handUp:_handUp,peerId:_myPeerId,
+    forceMuted:_myForceMuted});
 }
 
 /* ── Renegotiation (for mid-session track changes like screen share) ── */
@@ -2983,13 +3114,25 @@ function handleData(from, d){
 
     case 'edu-force-mute':
       if(d.mute){
-        _micOn=false;
-        _localStream?.getAudioTracks().forEach(t=>t.enabled=false);
+        _myForceMuted = true;     // lock the mute — student cannot self-unmute
+        _micOn = false;
+        _localStream?.getAudioTracks().forEach(t=>{ t.enabled=false; });
         broadcastMeta();
-        $('ctrl-mic').classList.add('off');
-        $('ctrl-mic').querySelector('span').textContent='Unmute';
+        // Visually lock the mic button: disabled + distinct locked style
+        const micBtn=$('ctrl-mic');
+        micBtn.classList.add('off');
+        micBtn.classList.add('force-muted');  // CSS hook for locked state
+        micBtn.querySelector('span').textContent='Muted';
+        micBtn.title='You have been muted by the instructor';
+        // Sync icon to muted state
+        if(micBtn.querySelector('svg')) micBtn.querySelector('svg').replaceWith(micSVG(true));
         showToast(`🔇 ${d.by||'Instructor'} muted your microphone`);
       } else {
+        _myForceMuted = false;    // unlock — student may now toggle their own mic
+        // Restore button to normal interactive state
+        const micBtn=$('ctrl-mic');
+        micBtn.classList.remove('force-muted');
+        micBtn.title=_micOn?'Mute microphone':'Unmute microphone';
         showToast(`🔈 ${d.by||'Instructor'} allowed you to unmute`);
       }
       break;
@@ -3014,10 +3157,17 @@ function handleData(from, d){
       break;
 
         case 'edu-screen-start':
-      // Set _peerSharing BEFORE ontrack fires — enables byDC detection in ontrack
-      _peerSharing=from;
+      // Set screen-share identity before ontrack fires so the receiver can classify it.
+      rememberRemoteScreenShare({
+        active:true,
+        peerId:d.sharerPeerId||from,
+        name:d.sharer||_peerNames[from]||'Instructor',
+        streamId:d.streamId||null,
+        trackId:d.trackId||null,
+      });
       {
-        const sharerName=d.sharer||_peerNames[from]||'Instructor';
+        const sharePeerId=d.sharerPeerId||from;
+        const sharerName=d.sharer||_peerNames[sharePeerId]||'Instructor';
         const label=`🖥 ${sharerName} is sharing their screen`;
 
         if($('screen-spotlight')?.classList.contains('visible')){
@@ -3037,7 +3187,7 @@ function handleData(from, d){
           if($('screen-spotlight')?.classList.contains('visible')){
             clearInterval(poll); return;
           }
-          const pc=_peerConns[from];
+          const pc=_peerConns[sharePeerId];
           if(pc){
             const videoReceivers=pc.getReceivers().filter(r=>
               r.track?.kind==='video'&&r.track.readyState==='live');
@@ -3047,10 +3197,10 @@ function handleData(from, d){
             let screenTrack=null;
             if(videoReceivers.length>=2){
               // Find the one NOT already in _peerStreams
-              const camTrackIds=new Set((_peerStreams[from]?.getVideoTracks()||[]).map(t=>t.id));
+              const camTrackIds=new Set((_peerStreams[sharePeerId]?.getVideoTracks()||[]).map(t=>t.id));
               const screen=videoReceivers.find(r=>!camTrackIds.has(r.track.id));
               screenTrack=screen?.track||videoReceivers[1].track;
-            } else if(videoReceivers.length===1&&_peerSharing===from){
+            } else if(videoReceivers.length===1&&_peerSharing===sharePeerId){
               screenTrack=videoReceivers[0].track;
             }
             if(screenTrack){
@@ -3065,7 +3215,7 @@ function handleData(from, d){
       break;
 
         case 'edu-screen-stop':
-      _peerSharing=null; hideSpotlight(); patchVideoGrid();
+      rememberRemoteScreenShare(null);
       showToast('🖥 Screen share ended');
       break;
 

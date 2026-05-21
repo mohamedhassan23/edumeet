@@ -11,6 +11,12 @@ function broadcast(peers, payload, excludeId) {
   for (const p of peers) if (p.id !== excludeId) send(p.ws, payload);
 }
 
+function publicMediaState(room) {
+  return {
+    screenShare: room?.mediaState?.screenShare || null,
+  };
+}
+
 function handleJoin(ws, msg, state) {
   const roomId = msg.roomId || session.generateRoomId();
   // Pass role to session so it can be relayed to other peers
@@ -36,6 +42,7 @@ function handleJoin(ws, msg, state) {
     peerId,
     mode:       room.mode,
     iceServers: ICE_SERVERS,
+    mediaState: publicMediaState(room),
     // Include name AND role for every existing peer so newcomer can populate correctly
     peers:      others.map(p => ({ id: p.id, name: p.name, role: p.role || 'student' })),
   });
@@ -75,6 +82,40 @@ function handleRelay(ws, msg, state) {
   }
 }
 
+function handleMediaState(ws, msg, state) {
+  if (!state.peerId) { send(ws, { type: 'error', code: 'not_joined' }); return; }
+  const room = session.getRoom(state.roomId);
+  if (!room) return;
+
+  if (!room.mediaState) room.mediaState = { screenShare: null };
+
+  if (msg.media === 'screenShare') {
+    const self = room.peers.get(state.peerId);
+    const current = room.mediaState.screenShare;
+
+    if (msg.active) {
+      room.mediaState.screenShare = {
+        active: true,
+        peerId: state.peerId,
+        name: self?.name || msg.name || 'Peer',
+        role: self?.role || 'student',
+        streamId: typeof msg.streamId === 'string' ? msg.streamId : null,
+        trackId: typeof msg.trackId === 'string' ? msg.trackId : null,
+        updatedAt: Date.now(),
+      };
+    } else if (!current || current.peerId === state.peerId) {
+      room.mediaState.screenShare = null;
+    }
+
+    room.lastActivity = Date.now();
+    broadcast(session.getRoomPeers(state.peerId), {
+      type: 'media-state',
+      from: state.peerId,
+      mediaState: publicMediaState(room),
+    }, null);
+  }
+}
+
 function handleLeave(ws, state) {
   if (!state.peerId) return;
   const peerId  = state.peerId;
@@ -82,9 +123,23 @@ function handleLeave(ws, state) {
   // Snapshot remaining peers BEFORE leaveRoom() — it may delete the room if last peer
   const room = session.getRoom(roomId);
   const remaining = room ? [...room.peers.values()].filter(p => p.id !== peerId) : [];
+  let clearedMediaState = false;
+  if (room?.mediaState?.screenShare?.peerId === peerId) {
+    room.mediaState.screenShare = null;
+    clearedMediaState = true;
+  }
   session.leaveRoom(peerId);
   // Notify remaining peers
-  if (remaining.length) broadcast(remaining, { type: 'peer_left', peerId }, null);
+  if (remaining.length) {
+    if (clearedMediaState) {
+      broadcast(remaining, {
+        type: 'media-state',
+        from: peerId,
+        mediaState: { screenShare: null },
+      }, null);
+    }
+    broadcast(remaining, { type: 'peer_left', peerId }, null);
+  }
   console.log(`[signal] ${peerId.slice(0,8)} left`);
   state.peerId = null;
   state.roomId = null;
@@ -118,6 +173,7 @@ function setupSignaling(server) {
         case 'answer':
         case 'ice-candidate':
         case 'call-signal':   handleRelay(ws, msg, state);   break;
+        case 'media-state':   handleMediaState(ws, msg, state); break;
         case 'leave':         handleLeave(ws, state);         break;
         default:
           send(ws, { type: 'error', code: 'unknown_type', message: `Unknown type: ${msg.type}` });

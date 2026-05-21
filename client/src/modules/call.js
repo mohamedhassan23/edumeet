@@ -179,7 +179,14 @@ window.CallModule = (() => {
 
   /* ── Track management ── */
   function _addLocal(peerId) {
-    const tracks = [...(_local?.getTracks()||[]), ...(_screen?.getTracks()||[])];
+    /* 
+       IMPORTANT:
+       If screen sharing is active, do NOT send camera + screen together.
+       Late joiners must receive the currently shared screen track immediately.
+    */
+    const tracks = _sharing && _screen
+      ? [...(_screen.getTracks() || [])]
+      : [...(_local?.getTracks() || [])];
     const peers = peerId ? [peerId] : RTCManager.connectedPeers();
     for (const pid of peers) {
       const pc = RTCManager._pcs[pid];
@@ -192,7 +199,26 @@ window.CallModule = (() => {
 
   function onRemoteTrack(event, fromPeerId) {
     const track = event.track;
-    if (!_remotes[fromPeerId]) _remotes[fromPeerId] = new MediaStream();
+
+    if (!_remotes[fromPeerId]) {
+      _remotes[fromPeerId] = new MediaStream();
+    }
+
+    /*
+       IMPORTANT:
+       WebRTC late-join screen-share fix.
+       Always keep ONLY the latest remote video track.
+       Otherwise browsers may keep rendering the old camera track
+       while the new screen-share track exists silently in the stream.
+    */
+    if (track.kind === 'video') {
+      _remotes[fromPeerId]
+        .getVideoTracks()
+        .forEach(t => {
+          try { _remotes[fromPeerId].removeTrack(t); } catch (_) {}
+        });
+    }
+
     _remotes[fromPeerId].addTrack(track);
 
     const mode = window._getMode ? window._getMode() : 'p2p';
